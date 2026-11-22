@@ -24,24 +24,31 @@ from config import OUTPUT_DIR, PITCH_LENGTH, PITCH_WIDTH
 
 # ── CSV → samples.json ────────────────────────────────
 
-def csv_to_samples(csv_path: Path, output_path: Optional[Path] = None) -> Path:
+def _read_csv_rows(csv_path: Path) -> List[Dict[str, str]]:
+    """Read a detection CSV with encoding fallback (utf-8-sig → utf-8 → gbk)."""
+    for enc in ("utf-8-sig", "utf-8", "gbk"):
+        try:
+            with open(csv_path, "r", encoding=enc, newline="") as f:
+                return list(csv.DictReader(f))
+        except UnicodeDecodeError:
+            continue
+    raise UnicodeDecodeError("utf-8", b"", 0, 1, f"Cannot decode CSV: {csv_path}")
+
+
+def csv_to_samples(csv_path: Path, output_path: Optional[Path] = None, fps: float = 25.0) -> Path:
     """Convert detection CSV to samples.json format."""
     from data_tools.csv2json import build_samples
 
     if output_path is None:
         output_path = csv_path.parent / "samples.json"
 
-    rows = []
-    with open(csv_path, "r", encoding="utf-8-sig") as f:
-        reader = csv.DictReader(f)
-        for row in reader:
-            rows.append(row)
+    rows = _read_csv_rows(csv_path)
 
     field_corners = [
         [192, 108], [1728, 108], [1728, 972], [192, 972],
     ]
 
-    samples = build_samples(rows=rows, fps=25.0, field_corners=field_corners)
+    samples = build_samples(rows=rows, fps=fps, field_corners=field_corners)
 
     with open(output_path, "w", encoding="utf-8") as f:
         json.dump(samples, f, indent=2, ensure_ascii=False)
@@ -92,13 +99,11 @@ def compute_voronoi_vi(csv_path: Path, output_path: Optional[Path] = None) -> Pa
 def _load_team_map(csv_path: Path) -> Dict[int, str]:
     """Load player_id → team (home/away) mapping from CSV."""
     team_map = {}
-    with open(csv_path, "r", encoding="utf-8-sig") as f:
-        reader = csv.DictReader(f)
-        for row in reader:
-            pid = int(row.get("球员ID", -1))
-            team_val = int(row.get("队伍", -1))
-            if pid > 0 and team_val in (0, 1):
-                team_map[pid] = "home" if team_val == 0 else "away"
+    for row in _read_csv_rows(csv_path):
+        pid = int(row.get("球员ID", -1))
+        team_val = int(row.get("队伍", -1))
+        if pid > 0 and team_val in (0, 1):
+            team_map[pid] = "home" if team_val == 0 else "away"
     return team_map
 
 
@@ -125,47 +130,6 @@ def generate_vi_chart(vi_json: Path, output_path: Optional[Path] = None) -> Path
 
     if output_path is None:
         output_path = vi_json.parent / "vi_distribution_chart.png"
-    plt.savefig(str(output_path), dpi=100, bbox_inches="tight")
-    plt.close(fig)
-    return output_path
-
-
-def generate_player_ranking(voronoi_json: Path, output_path: Optional[Path] = None) -> Optional[Path]:
-    """Player VI ranking bar chart."""
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-
-    with open(voronoi_json, "r", encoding="utf-8") as f:
-        data = json.load(f)
-
-    player_vi_sum: Dict[str, float] = {}
-    player_vi_count: Dict[str, int] = {}
-    for fn, fdata in data.get("frames", {}).items():
-        for pid, vi_val in fdata.get("player_vi", {}).items():
-            player_vi_sum[pid] = player_vi_sum.get(pid, 0.0) + vi_val
-            player_vi_count[pid] = player_vi_count.get(pid, 0) + 1
-
-    if not player_vi_sum:
-        return None
-
-    player_avg = sorted(
-        [(f"P{pid}", player_vi_sum[pid] / player_vi_count[pid])
-         for pid in player_vi_sum],
-        key=lambda x: -x[1],
-    )[:15]
-
-    pids, vavgs = zip(*player_avg)
-
-    fig, ax = plt.subplots(figsize=(12, 6))
-    colors = plt.cm.viridis(np.linspace(0.2, 0.9, len(pids)))
-    ax.barh(list(reversed(pids)), list(reversed(vavgs)), color=list(reversed(colors)))
-    ax.set_xlabel("Average Voronoi VI")
-    ax.set_title("Player Ranking by Voronoi Influence (Top 15)")
-    ax.invert_yaxis()
-
-    if output_path is None:
-        output_path = voronoi_json.parent / "player_vi_ranking.png"
     plt.savefig(str(output_path), dpi=100, bbox_inches="tight")
     plt.close(fig)
     return output_path
@@ -241,6 +205,130 @@ def generate_vi_density(vi_json: Path, output_path: Optional[Path] = None) -> Pa
 
     if output_path is None:
         output_path = vi_json.parent / "vi_distribution_density.png"
+    plt.savefig(str(output_path), dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    return output_path
+
+
+# ── Paper Clustering VI Charts (player / team) ────────
+
+def generate_player_vi_ranking(vi_json: Path, csv_path: Path,
+                               output_path: Optional[Path] = None) -> Optional[Path]:
+    """Player ranking by paper clustering VI (mean per-player VI rate, bits/s).
+
+    Reads the clustering VI JSON (list of per-timestep dicts) — NOT the Voronoi
+    influence JSON. Excludes the two goal nodes (track_id -1/-2).
+    """
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    with open(vi_json, "r", encoding="utf-8") as f:
+        data = json.load(f)
+
+    team_map = _load_team_map(csv_path)
+
+    sums: Dict[str, float] = {}
+    counts: Dict[str, int] = {}
+    for d in data:
+        for pid, rate in d.get("player_vi", {}).items():
+            if pid in ("-1", "-2"):
+                continue  # goal nodes
+            sums[pid] = sums.get(pid, 0.0) + float(rate)
+            counts[pid] = counts.get(pid, 0) + 1
+
+    if not sums:
+        return None
+
+    avg = {pid: sums[pid] / counts[pid] for pid in sums}
+    ranked = sorted(avg.items(), key=lambda kv: -kv[1])[:15]
+
+    labels, values, colors = [], [], []
+    for pid, v in ranked:
+        team = team_map.get(int(pid), "?")
+        labels.append(f"P{pid} ({team})")
+        values.append(v)
+        colors.append("#1E90FF" if team == "home" else "#FF6347" if team == "away" else "#9E9E9E")
+
+    labels.reverse(); values.reverse(); colors.reverse()
+
+    fig, ax = plt.subplots(figsize=(12, 6))
+    ax.barh(labels, values, color=colors)
+    ax.set_xlabel("Mean VI rate (bits/s)")
+    ax.set_title("Player Ranking by Paper Clustering VI (Top 15)")
+    ax.grid(True, axis="x", alpha=0.3)
+
+    if output_path is None:
+        output_path = vi_json.parent / "player_vi_ranking.png"
+    plt.savefig(str(output_path), dpi=100, bbox_inches="tight")
+    plt.close(fig)
+    return output_path
+
+
+def generate_team_vi_chart(vi_json: Path, output_path: Optional[Path] = None) -> Path:
+    """Team VI rate (paper clustering VI) over time: home vs away."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    with open(vi_json, "r", encoding="utf-8") as f:
+        data = json.load(f)
+
+    times = [d["timestamp"] for d in data]
+    home = [float(d.get("team_vi", {}).get("home", 0.0)) for d in data]
+    away = [float(d.get("team_vi", {}).get("away", 0.0)) for d in data]
+
+    fig, ax = plt.subplots(figsize=(12, 4))
+    ax.plot(times, home, color="#1E90FF", lw=1.5, label="Home team")
+    ax.plot(times, away, color="#FF6347", lw=1.5, label="Away team")
+    ax.set_xlabel("Time (seconds)")
+    ax.set_ylabel("Team VI rate (bits/s)")
+    ax.set_title("Team VI Rate (Paper Clustering VI)")
+    ax.legend(); ax.grid(True, alpha=0.3)
+
+    if output_path is None:
+        output_path = vi_json.parent / "team_vi_chart.png"
+    plt.savefig(str(output_path), dpi=100, bbox_inches="tight")
+    plt.close(fig)
+    return output_path
+
+
+def generate_player_vi_timeseries(vi_json: Path, csv_path: Path, player_id: int,
+                                  output_path: Optional[Path] = None) -> Path:
+    """Single player paper VI rate over time, overlaid with home/away team VI."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    with open(vi_json, "r", encoding="utf-8") as f:
+        data = json.load(f)
+
+    team_map = _load_team_map(csv_path)
+    pid_key = str(player_id)
+
+    times = [d["timestamp"] for d in data]
+    pvals = [float(d.get("player_vi", {}).get(pid_key, 0.0)) for d in data]
+    home = [float(d.get("team_vi", {}).get("home", 0.0)) for d in data]
+    away = [float(d.get("team_vi", {}).get("away", 0.0)) for d in data]
+
+    if all(v == 0.0 for v in pvals):
+        raise ValueError(f"Player {player_id} not found in clustering VI data")
+
+    team = team_map.get(player_id, "?")
+    fig, ax = plt.subplots(figsize=(12, 5))
+    ax.plot(times, pvals, color="#FF1493", lw=1.5, alpha=0.9,
+            label=f"P{player_id} ({team}) VI rate")
+    ax.plot(times, home, color="#1E90FF", lw=1.2, alpha=0.6, linestyle="--",
+            label="Home team VI rate")
+    ax.plot(times, away, color="#FF6347", lw=1.2, alpha=0.6, linestyle="--",
+            label="Away team VI rate")
+    ax.set_xlabel("Time (seconds)")
+    ax.set_ylabel("VI rate (bits/s)")
+    ax.set_title(f"Player {player_id} vs Team VI Rate (Paper Clustering VI)")
+    ax.legend(); ax.grid(True, alpha=0.3)
+
+    if output_path is None:
+        output_path = vi_json.parent / f"player_{player_id}_vi_timeseries.png"
     plt.savefig(str(output_path), dpi=150, bbox_inches="tight")
     plt.close(fig)
     return output_path
@@ -365,85 +453,6 @@ def generate_ball_trajectory(
 
     if output_path is None:
         output_path = csv_path.parent / "ball_trajectory.png"
-    plt.savefig(str(output_path), dpi=150, bbox_inches="tight")
-    plt.close(fig)
-    return output_path
-
-
-# ── Player vs Team VI ─────────────────────────────────
-
-def generate_player_with_team_vi(
-    voronoi_json: Path,
-    csv_path: Path,
-    player_id: int,
-    output_path: Optional[Path] = None,
-) -> Path:
-    """Single player VI vs team average comparison."""
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-
-    with open(voronoi_json, "r", encoding="utf-8") as f:
-        data = json.load(f)
-
-    team_map = _load_team_map(csv_path)
-    pid = str(player_id)
-
-    frames_data: Dict[int, float] = {}
-    home_vi: Dict[int, List[float]] = defaultdict(list)
-    away_vi: Dict[int, List[float]] = defaultdict(list)
-
-    for fn_str, fdata in data.get("frames", {}).items():
-        fn = int(fn_str)
-        player_vi_map = fdata.get("player_vi", {})
-        if pid in player_vi_map:
-            frames_data[fn] = float(player_vi_map[pid])
-        for opid, vi_val in player_vi_map.items():
-            opid_int = int(opid)
-            team = team_map.get(opid_int)
-            if team == "home":
-                home_vi.setdefault(fn, []).append(float(vi_val))
-            elif team == "away":
-                away_vi.setdefault(fn, []).append(float(vi_val))
-
-    if not frames_data:
-        raise ValueError(f"Player {player_id} not found")
-
-    sorted_fns = sorted(frames_data.keys())
-    player_vals = [frames_data[fn] for fn in sorted_fns]
-    home_avg = [np.mean(home_vi.get(fn, [0])) for fn in sorted_fns]
-    away_avg = [np.mean(away_vi.get(fn, [0])) for fn in sorted_fns]
-
-    fig = plt.figure(figsize=(16, 6))
-    gs = fig.add_gridspec(1, 2, width_ratios=[3, 1])
-
-    ax1 = fig.add_subplot(gs[0])
-    ax1.plot(sorted_fns, player_vals, color="#FF1493", lw=2, alpha=0.8, label=f"P{player_id}")
-    ax1.plot(sorted_fns, home_avg, color="#1E90FF", lw=1.5, alpha=0.6, linestyle="--", label="Home avg")
-    ax1.plot(sorted_fns, away_avg, color="#FF6347", lw=1.5, alpha=0.6, linestyle="--", label="Away avg")
-    ax1.set_xlabel("Frame"); ax1.set_ylabel("VI")
-    ax1.set_title(f"Player {player_id} VI vs Team Averages")
-    ax1.legend(); ax1.grid(alpha=0.3)
-
-    ax2 = fig.add_subplot(gs[1])
-    player_mean = np.mean(player_vals)
-    team_vals, team_labels = [], []
-    if home_avg:
-        team_vals.append(np.mean(home_avg)); team_labels.append("Home")
-    if away_avg:
-        team_vals.append(np.mean(away_avg)); team_labels.append("Away")
-
-    all_means = [player_mean] + team_vals
-    all_labels = [f"P{player_id}"] + team_labels
-    colors = ["#FF1493"] + ["#1E90FF", "#FF6347"][:len(team_vals)]
-    ax2.bar(all_labels, all_means, color=colors)
-    ax2.set_ylabel("Mean VI")
-    ax2.set_title("Player vs Team VI")
-
-    plt.tight_layout()
-
-    if output_path is None:
-        output_path = voronoi_json.parent / f"player_{player_id}_team_vi.png"
     plt.savefig(str(output_path), dpi=150, bbox_inches="tight")
     plt.close(fig)
     return output_path
@@ -584,52 +593,3 @@ def merge_csvs(csv_paths: List[Path], output_path: Path) -> Path:
     return output_path
 
 
-def generate_player_timeseries(voronoi_json: Path, player_id: int,
-                                output_path: Optional[Path] = None) -> Path:
-    """Single player VI time series + distribution chart."""
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    from scipy.stats import gaussian_kde
-    from scipy.ndimage import uniform_filter1d
-
-    with open(voronoi_json, "r", encoding="utf-8") as f:
-        data = json.load(f)
-    pid = str(player_id)
-    frames_data = {}
-    for fn, fdata in data.get("frames", {}).items():
-        pvi = fdata.get("player_vi", {}).get(pid)
-        if pvi is not None:
-            frames_data[int(fn)] = float(pvi)
-    if not frames_data:
-        raise ValueError(f"Player {player_id} not found")
-    sorted_fns = sorted(frames_data.keys())
-    vi_vals = [frames_data[fn] for fn in sorted_fns]
-
-    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(14, 10))
-    ax1.plot(sorted_fns, vi_vals, alpha=0.4, color="#FF1493", lw=0.8, label="Frame VI")
-    if len(vi_vals) >= 10:
-        sm = uniform_filter1d(vi_vals, size=min(10, len(vi_vals)))
-        ax1.plot(sorted_fns, sm, color="#FF1493", lw=2, label="Smoothed")
-    mv = np.mean(vi_vals)
-    ax1.axhline(mv, color="green", ls="--", lw=1, label=f"Mean: {mv:.4f}")
-    ax1.set_xlabel("Frame"); ax1.set_ylabel("VI")
-    ax1.set_title(f"Player {player_id} — VI Time Series"); ax1.legend(); ax1.grid(alpha=0.3)
-
-    arr = np.array(vi_vals)
-    ax2.hist(arr, bins=20, density=True, alpha=0.6, color="steelblue", edgecolor="black")
-    try:
-        kde = gaussian_kde(arr, bw_method="scott")
-        xr = np.linspace(arr.min(), arr.max(), 200)
-        ax2.plot(xr, kde(xr), "r-", lw=2, label="KDE")
-    except Exception: pass
-    ax2.axvline(np.mean(arr), color="green", ls="--", label=f"Mean: {np.mean(arr):.4f}")
-    ax2.axvline(np.median(arr), color="orange", ls="--", label=f"Median: {np.median(arr):.4f}")
-    ax2.set_xlabel("VI"); ax2.set_ylabel("Density")
-    ax2.set_title(f"Player {player_id} — VI Distribution"); ax2.legend(); ax2.grid(alpha=0.3)
-    plt.tight_layout()
-
-    if output_path is None:
-        output_path = voronoi_json.parent / f"player_{player_id}_vi_timeseries.png"
-    plt.savefig(str(output_path), dpi=150, bbox_inches="tight"); plt.close(fig)
-    return output_path

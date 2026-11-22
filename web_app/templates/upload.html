@@ -31,7 +31,7 @@
     <div id="vid-status"></div>
 </div>
 
-<div class="card" id="csv-card" style="display:none">
+<div class="card" id="csv-card">
     <h3>Step 2 & 3: 上传 CSV 检测结果 (从 ModelArts)</h3>
     <p class="hint">将 ModelArts 上的 player_final_real_coords_*.csv 上传</p>
     <input type="file" id="csv-input" accept=".csv" multiple hidden>
@@ -41,12 +41,12 @@
     <div style="margin-top:1rem">
         <label><b>分析类型:</b></label>
         <select id="analysis-type" style="margin-left:.5rem; padding:.4rem; font-size:1rem">
-            <option value="full">完整分析 (VI时序+密度+排名+Top3热力图)</option>
-            <option value="player">单球员分析 (VI+球队对比+热力图)</option>
-            <option value="trajectory">轨迹可视化 (多球员+足球)</option>
-            <option value="voronoi">Voronoi 多边形 (按%选帧)</option>
-            <option value="vi_only">仅 VI 分布 (时序+密度+排名)</option>
-            <option value="heatmap">仅热力图</option>
+            <option value="full">完整分析 (论文聚类VI: 全场+球队+球员排名+Top3热力图)</option>
+            <option value="player">单球员分析 (论文聚类VI率+热力图)</option>
+            <option value="trajectory">轨迹可视化 (多球员+足球, 空间视图)</option>
+            <option value="voronoi">Voronoi 多边形 (附加项, 按%选帧, 非论文VI)</option>
+            <option value="vi_only">仅 VI 分布 (论文聚类VI: 全场+球队+球员排名)</option>
+            <option value="heatmap">仅热力图 (空间视图)</option>
         </select>
     </div>
 

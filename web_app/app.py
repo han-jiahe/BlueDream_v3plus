@@ -4,11 +4,12 @@ Video upload → ModelArts GPU detection → CSV download → Local VI analysis
 """
 
 import json
+import re
 import shutil
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Dict, Optional
 
 from fastapi import FastAPI, File, Form, UploadFile, Request
 from fastapi.responses import HTMLResponse, FileResponse, JSONResponse
@@ -18,24 +19,54 @@ from config import BASE_DIR, UPLOAD_DIR, OUTPUT_DIR, ALLOWED_EXTENSIONS
 from pipeline import (
     merge_csvs,
     compute_voronoi_vi, compute_vi_distribution,
-    generate_vi_chart, generate_player_ranking, generate_heatmap,
-    generate_player_timeseries, generate_vi_density,
-    generate_player_with_team_vi, generate_voronoi_frame,
+    generate_vi_chart, generate_heatmap, generate_vi_density,
+    generate_player_vi_ranking, generate_team_vi_chart,
+    generate_player_vi_timeseries,
+    generate_voronoi_frame,
     generate_multi_player_trajectory, generate_ball_trajectory,
     _load_team_map,
     csv_to_samples,
 )
 
 
+_TASK_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def _safe_task_dir(task_id: str) -> Optional[Path]:
+    """Return OUTPUT_DIR/task_id only if task_id is a safe token inside OUTPUT_DIR."""
+    if not task_id or not _TASK_ID_RE.match(task_id):
+        return None
+    task_dir = (OUTPUT_DIR / task_id).resolve()
+    out_root = OUTPUT_DIR.resolve()
+    if not str(task_dir).startswith(str(out_root) + "\\") and task_dir != out_root:
+        return None
+    return task_dir
+
+
+def _player_mean_vi(vi_json: Path) -> Dict[str, float]:
+    """Mean paper per-player VI rate (bits/s) across timesteps, excluding goal nodes."""
+    with open(vi_json, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    sums: Dict[str, float] = {}
+    counts: Dict[str, int] = {}
+    for d in data:
+        for pid, rate in d.get("player_vi", {}).items():
+            if pid in ("-1", "-2"):
+                continue
+            sums[pid] = sums.get(pid, 0.0) + float(rate)
+            counts[pid] = counts.get(pid, 0) + 1
+    return {pid: sums[pid] / counts[pid] for pid in sums}
+
+
 # ── Analysis Types ────────────────────────────────────
 
 ANALYSIS_TYPES = {
-    "full": "Full Analysis (VI Distribution + Ranking + Density + Top3 Heatmaps)",
-    "player": "Single Player Analysis (VI + Team Comparison + Heatmap)",
-    "trajectory": "Trajectory Visualization (Multi-player + Optional Ball)",
-    "voronoi": "Voronoi Viewer (select by match %)",
-    "vi_only": "VI Distribution Only (Time-series + Density + Ranking)",
-    "heatmap": "Heatmap Only",
+    "full": "Full Analysis (paper clustering VI: full-field + team + player ranking + Top3 heatmaps)",
+    "player": "Single Player Analysis (paper clustering VI rate + heatmap)",
+    "trajectory": "Trajectory Visualization (Multi-player + Optional Ball, spatial only)",
+    "voronoi": "Voronoi Viewer (add-on: select by match %, NOT the paper VI)",
+    "vi_only": "VI Distribution Only (paper clustering VI: full-field + team + player ranking)",
+    "heatmap": "Heatmap Only (spatial only)",
 }
 
 app = FastAPI(title="BlueDream v3plus")
@@ -86,8 +117,21 @@ async def upload_video(file: UploadFile = File(...)):
 
 
 @app.post("/upload-csv")
-async def upload_csv(file: UploadFile = File(...), video_id: str = Form("")):
-    """Upload ModelArts detection result CSV."""
+async def upload_csv(file: UploadFile = File(...), video_id: str = Form(""), task_id: str = Form("")):
+    """Upload a detection CSV. Reuses an existing task dir when task_id resolves."""
+    if task_id:
+        task_dir = _safe_task_dir(task_id)
+        if task_dir is not None and task_dir.exists():
+            save_path = task_dir / file.filename
+            with open(save_path, "wb") as f:
+                shutil.copyfileobj(file.file, f, length=8 * 1024 * 1024)
+            csv_count = len(list(task_dir.glob("*.csv")))
+            return JSONResponse({
+                "task_id": task_id,
+                "csv_file": file.filename,
+                "csv_count": csv_count,
+            })
+
     task_id = datetime.now().strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:6]
     task_dir = OUTPUT_DIR / task_id
     task_dir.mkdir(parents=True, exist_ok=True)
@@ -113,17 +157,15 @@ async def analyze(
     analysis_type: str = Form("full"),
     player_id: str = Form(""),
     include_ball: str = Form("0"),
+    fps: str = Form("25"),
 ):
-    """Run VI analysis on detection CSV."""
-    if task_id:
-        task_dir = OUTPUT_DIR / task_id
-    elif video_id:
-        task_dir = OUTPUT_DIR / video_id
-    else:
-        return HTMLResponse("<h3>Missing parameters</h3>", status_code=400)
+    """Run analysis on detection CSV (paper clustering VI + spatial extras)."""
+    if not task_id:
+        return HTMLResponse("<h3>Missing task_id</h3>", status_code=400)
 
-    if not task_dir.exists():
-        return HTMLResponse(f"<h3>Task directory not found: {task_dir}</h3>", status_code=404)
+    task_dir = _safe_task_dir(task_id)
+    if task_dir is None or not task_dir.exists():
+        return HTMLResponse(f"<h3>Task directory not found: {task_id}</h3>", status_code=404)
 
     csv_files = sorted(task_dir.glob("*.csv"))
     if not csv_files:
@@ -136,74 +178,81 @@ async def analyze(
         merged_csv = csv_files[0]
 
     try:
+        fps_val = float(fps) if fps else 25.0
+    except ValueError:
+        fps_val = 25.0
+
+    # Normalize unknown analysis_type → full
+    if analysis_type not in ("full", "player", "vi_only", "voronoi", "trajectory", "heatmap"):
+        analysis_type = "full"
+
+    needs_vi = analysis_type in ("full", "vi_only", "player")
+    needs_voronoi = analysis_type == "voronoi"
+
+    try:
         charts = []
 
-        # Voronoi VI (needed for most analysis types)
-        voronoi_json = compute_voronoi_vi(merged_csv)
-
-        # Clustering VI
-        samples_json = task_dir / "samples.json"
+        # ── Paper clustering VI (required for VI analysis types; fatal on failure) ──
         vi_json = None
-        try:
-            csv_to_samples(merged_csv, samples_json)
+        if needs_vi:
+            samples_json = task_dir / "samples.json"
+            csv_to_samples(merged_csv, samples_json, fps=fps_val)
             vi_json = compute_vi_distribution(samples_json)
-        except Exception as e:
-            print(f"[WARN] Clustering VI failed (non-fatal): {e}")
+
+        # ── Voronoi influence (add-on, only for the voronoi viewer) ──
+        voronoi_json = compute_voronoi_vi(merged_csv) if needs_voronoi else None
 
         team_map = _load_team_map(merged_csv)
 
-        # ── Generate charts by analysis type ──
         if analysis_type == "full":
-            if vi_json:
-                charts.append(("VI Distribution Timeline", generate_vi_chart(vi_json).name))
-                charts.append(("VI Probability Density", generate_vi_density(vi_json).name))
-            rc = generate_player_ranking(voronoi_json)
+            charts.append(("Full-field VI Rate Timeline", generate_vi_chart(vi_json).name))
+            charts.append(("Team VI Rate (home vs away)", generate_team_vi_chart(vi_json).name))
+            charts.append(("Full-field VI Rate Density", generate_vi_density(vi_json).name))
+            rc = generate_player_vi_ranking(vi_json, merged_csv)
             if rc:
-                charts.append(("Player VI Ranking", rc.name))
-            # Top 3 players heatmaps
-            with open(voronoi_json, "r", encoding="utf-8") as f:
-                vdata = json.load(f)
-            player_total_vi = {}
-            for fdata in vdata.get("frames", {}).values():
-                for pid, vi_val in fdata.get("player_vi", {}).items():
-                    player_total_vi[pid] = player_total_vi.get(pid, 0.0) + float(vi_val)
-            top_players = sorted(player_total_vi, key=player_total_vi.get, reverse=True)[:3]
-            for pid_str in top_players:
+                charts.append(("Player VI Ranking (paper)", rc.name))
+            mean_vi = _player_mean_vi(vi_json)
+            top3 = sorted(mean_vi, key=mean_vi.get, reverse=True)[:3]
+            for pid_str in top3:
                 pid = int(pid_str)
                 team_tag = f"({team_map.get(pid, '?')})" if pid in team_map else ""
                 charts.append(
-                    (f"Player {pid} {team_tag} Heatmap (Total VI: {player_total_vi[pid_str]:.3f})",
+                    (f"Player {pid} {team_tag} Heatmap (Mean VI rate: {mean_vi[pid_str]:.4f} bit/s)",
                      generate_heatmap(merged_csv, pid).name)
                 )
 
-        elif analysis_type == "player" and player_id:
+        elif analysis_type == "vi_only":
+            charts.append(("Full-field VI Rate Timeline", generate_vi_chart(vi_json).name))
+            charts.append(("Full-field VI Rate Density", generate_vi_density(vi_json).name))
+            charts.append(("Team VI Rate (home vs away)", generate_team_vi_chart(vi_json).name))
+            rc = generate_player_vi_ranking(vi_json, merged_csv)
+            if rc:
+                charts.append(("Player VI Ranking (paper)", rc.name))
+
+        elif analysis_type == "player":
+            if not player_id:
+                return HTMLResponse("<h3>player analysis requires player_id</h3>", status_code=400)
             pid = int(player_id.strip())
             team_tag = f"({team_map.get(pid, '?')})" if pid in team_map else ""
             charts.append(
-                (f"Player {pid} {team_tag} vs Team VI",
-                 generate_player_with_team_vi(voronoi_json, merged_csv, pid).name)
+                (f"Player {pid} {team_tag} VI Rate vs Team",
+                 generate_player_vi_timeseries(vi_json, merged_csv, pid).name)
             )
             charts.append(
                 (f"Player {pid} {team_tag} Heatmap",
                  generate_heatmap(merged_csv, pid).name)
             )
 
-        elif analysis_type == "vi_only":
-            if vi_json:
-                charts.append(("VI Distribution Timeline", generate_vi_chart(vi_json).name))
-                charts.append(("VI Probability Density", generate_vi_density(vi_json).name))
-            rc = generate_player_ranking(voronoi_json)
-            if rc:
-                charts.append(("Player VI Ranking", rc.name))
-
         elif analysis_type == "voronoi":
             pct = float(player_id) if player_id else 50
             charts.append(
-                (f"Voronoi @ {pct:.0f}%",
+                (f"Voronoi @ {pct:.0f}% (附加)",
                  generate_voronoi_frame(voronoi_json, merged_csv, pct).name)
             )
 
-        elif analysis_type == "trajectory" and player_id:
+        elif analysis_type == "trajectory":
+            if not player_id:
+                return HTMLResponse("<h3>trajectory analysis requires player_id(s)</h3>", status_code=400)
             ids = [int(x.strip()) for x in player_id.replace(",", " ").split() if x.strip()]
             show_ball = include_ball == "1"
             if ids:
@@ -216,17 +265,11 @@ async def analyze(
                 if ball_path:
                     charts.append(("Ball Trajectory", ball_path.name))
 
-        elif analysis_type == "heatmap" and player_id:
+        elif analysis_type == "heatmap":
+            if not player_id:
+                return HTMLResponse("<h3>heatmap analysis requires player_id</h3>", status_code=400)
             pid = int(player_id.strip())
             charts.append((f"Player {pid} Heatmap", generate_heatmap(merged_csv, pid).name))
-
-        else:
-            # Default: same as full
-            if vi_json:
-                charts.append(("VI Distribution Timeline", generate_vi_chart(vi_json).name))
-            rc = generate_player_ranking(voronoi_json)
-            if rc:
-                charts.append(("Player VI Ranking", rc.name))
 
         # ── Build results HTML ──
         task_name = task_dir.name
@@ -258,8 +301,8 @@ async def analyze(
 @app.get("/results/{task_id}")
 async def view_results(request: Request, task_id: str):
     """View existing analysis results."""
-    task_dir = OUTPUT_DIR / task_id
-    if not task_dir.exists():
+    task_dir = _safe_task_dir(task_id)
+    if task_dir is None or not task_dir.exists():
         return HTMLResponse("<h3>Task not found</h3>", status_code=404)
 
     pngs = sorted(task_dir.glob("*.png"))
@@ -329,7 +372,7 @@ _DEFAULT_UPLOAD_HTML = """<!DOCTYPE html>
 <body>
 <main class="container">
   <h1>BlueDream v3plus</h1>
-  <p class="subtitle">Football Video Analysis — YOLOv11n soccana + Voronoi VI</p>
+  <p class="subtitle">Football Video Analysis — YOLOv11n soccana + 聚类 VI (bit) + Voronoi 影响力(附加)</p>
 
   <div class="card">
     <h3>1. Upload Video</h3>
