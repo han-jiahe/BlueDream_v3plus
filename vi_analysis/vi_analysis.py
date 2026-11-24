@@ -14,14 +14,14 @@ from .clustering_vi import compute_vi_rates
 
 
 def compute_vi_distribution(samples_json_path, output_json_path,
-                            window_size=100, save_cluster_images=False):
+                            window_size=40, save_cluster_images=False):
     """
     计算逐时刻（滚动窗口）的 VI 率序列，保存到 JSON。
 
     Args:
         samples_json_path: samples.json 路径（video_processor / csv2json 产出）
         output_json_path: 输出 JSON 路径
-        window_size: 窗口长度（采样点数）。25fps 下 100 帧 = 4 秒；
+        window_size: 窗口长度（采样点数）。标准 10Hz 输入下 40 样本 = 4 秒；
                      论文原始口径为 lag=1（相邻聚类之间）。
         save_cluster_images: 是否保存每帧聚类可视化（可选，需 cv2）
 

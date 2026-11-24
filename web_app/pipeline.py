@@ -35,8 +35,8 @@ def _read_csv_rows(csv_path: Path) -> List[Dict[str, str]]:
     raise UnicodeDecodeError("utf-8", b"", 0, 1, f"Cannot decode CSV: {csv_path}")
 
 
-def csv_to_samples(csv_path: Path, output_path: Optional[Path] = None, fps: float = 25.0) -> Path:
-    """Convert detection CSV to samples.json format."""
+def csv_to_samples(csv_path: Path, output_path: Optional[Path] = None, fps: float = 10.0) -> Path:
+    """Convert detection CSV to samples.json format (standard input rate: 10Hz)."""
     from data_tools.csv2json import build_samples
 
     if output_path is None:
@@ -61,7 +61,7 @@ def csv_to_samples(csv_path: Path, output_path: Optional[Path] = None, fps: floa
 def compute_vi_distribution(
     samples_json: Path,
     output_path: Optional[Path] = None,
-    window_size: int = 100,  # 4 seconds @ 25 fps
+    window_size: int = 40,  # 4 seconds @ 10Hz standard
 ) -> Path:
     """Compute the paper's clustering VI rate over a rolling window (per-timestep)."""
     from vi_analysis import compute_vi_distribution as _compute

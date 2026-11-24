@@ -58,6 +58,16 @@
         <label><input type="checkbox" id="include-ball"> 同时显示足球轨迹</label>
     </div>
 
+    <div style="margin-top:.5rem">
+        <label><b>帧率 fps:</b></label>
+        <input type="number" id="fps-input" value="10" min="1" step="0.1"
+               style="padding:.4rem; margin-left:.5rem; width:90px">
+        <label style="margin-left:1rem"><b>窗口长度:</b></label>
+        <input type="number" id="window-input" value="40" min="1" step="1"
+               style="padding:.4rem; margin-left:.5rem; width:90px">
+        <span class="hint" style="margin-left:.5rem">(采样点数。标准 10Hz 填 fps=10、40=4s；1Hz 口径填 fps=1、1=论文 lag=1)</span>
+    </div>
+
     <button class="btn btn-primary" id="analyze-btn" disabled onclick="runAnalysis()">开始 VI 分析</button>
     <div id="analyze-status" class="loading" style="display:none">
         <p>正在分析中...</p>
@@ -146,6 +156,8 @@ async function runAnalysis() {
     var pid = document.getElementById('player-id-input').value;
     if (pid) fd.append('player_id', pid);
     fd.append('include_ball', document.getElementById('include-ball').checked ? '1' : '0');
+    fd.append('fps', document.getElementById('fps-input').value);
+    fd.append('window_size', document.getElementById('window-input').value);
     var r = await fetch('/analyze', {method:'POST', body:fd});
     var html = await r.text();
     document.getElementById('results-card').style.display = 'block';

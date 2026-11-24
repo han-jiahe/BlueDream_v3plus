@@ -157,7 +157,8 @@ async def analyze(
     analysis_type: str = Form("full"),
     player_id: str = Form(""),
     include_ball: str = Form("0"),
-    fps: str = Form("25"),
+    fps: str = Form("10"),
+    window_size: str = Form("40"),
 ):
     """Run analysis on detection CSV (paper clustering VI + spatial extras)."""
     if not task_id:
@@ -178,9 +179,13 @@ async def analyze(
         merged_csv = csv_files[0]
 
     try:
-        fps_val = float(fps) if fps else 25.0
+        fps_val = float(fps) if fps else 10.0
     except ValueError:
-        fps_val = 25.0
+        fps_val = 10.0
+    try:
+        window_val = max(1, int(window_size))
+    except ValueError:
+        window_val = 40
 
     # Normalize unknown analysis_type → full
     if analysis_type not in ("full", "player", "vi_only", "voronoi", "trajectory", "heatmap"):
@@ -197,7 +202,7 @@ async def analyze(
         if needs_vi:
             samples_json = task_dir / "samples.json"
             csv_to_samples(merged_csv, samples_json, fps=fps_val)
-            vi_json = compute_vi_distribution(samples_json)
+            vi_json = compute_vi_distribution(samples_json, window_size=window_val)
 
         # ── Voronoi influence (add-on, only for the voronoi viewer) ──
         voronoi_json = compute_voronoi_vi(merged_csv) if needs_voronoi else None
@@ -407,6 +412,8 @@ _DEFAULT_UPLOAD_HTML = """<!DOCTYPE html>
         <option value="heatmap">Heatmap Only</option>
       </select>
       <input type="text" name="player_id" placeholder="Player ID (for player/heatmap/trajectory)">
+      <input type="number" name="fps" value="10" min="1" step="0.1" placeholder="fps (default 10)">
+      <input type="number" name="window_size" value="40" min="1" step="1" placeholder="window size in samples (default 40 = 4s @10Hz)">
       <label style="display:flex; align-items:center; gap:0.5rem; margin-bottom:0.8rem;">
         <input type="checkbox" name="include_ball" value="1" style="width:auto;">
         Include Ball Trajectory
