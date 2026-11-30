@@ -34,6 +34,9 @@ def build_samples(
     fps: float,
     field_corners: List[List[float]],
 ) -> List[Dict[str, Any]]:
+    if not np.isfinite(fps) or fps <= 0:
+        raise ValueError("fps must be a positive finite number")
+
     frames: Dict[int, List[Dict[str, Any]]] = {}
     frame_order: List[int] = []
 
@@ -48,10 +51,6 @@ def build_samples(
         team = "home" if team_value == 0 else "away"
 
         player = {
-            "pixel": {
-                "x": float(row["画面X"]),
-                "y": float(row["画面Y"]),
-            },
             "bbox": "NULL",
             "track_id": int(row["球员ID"]),
             "team": team,
@@ -62,6 +61,19 @@ def build_samples(
                 "y": 68.0 - float(row["真实Y(米)"]),
             },
         }
+        # 画面X/画面Y 为旧 9 列格式的兼容列（新 5 列格式已移除）：
+        # 缺列或空串/非法值 → 省略 pixel 键。不能填 None——clustering.py
+        # visualize_clusters 以 'pixel' in player 判断，键存在但值为 None
+        # 会在 int(player['pixel']['x']) 处崩溃。
+        sx_raw, sy_raw = row.get("画面X"), row.get("画面Y")
+        if sx_raw is not None and sy_raw is not None:
+            try:
+                player["pixel"] = {
+                    "x": float(sx_raw),
+                    "y": float(sy_raw),
+                }
+            except ValueError:
+                pass
         if frame_num not in frames:
             frames[frame_num] = []
             frame_order.append(frame_num)

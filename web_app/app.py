@@ -4,6 +4,7 @@ Video upload → ModelArts GPU detection → CSV download → Local VI analysis
 """
 
 import json
+import math
 import re
 import shutil
 import uuid
@@ -182,10 +183,14 @@ async def analyze(
         fps_val = float(fps) if fps else 10.0
     except ValueError:
         fps_val = 10.0
+    if not math.isfinite(fps_val) or fps_val <= 0:
+        return HTMLResponse("<h3>fps must be a positive finite number</h3>", status_code=400)
     try:
-        window_val = max(1, int(window_size))
+        window_val = int(window_size) if window_size else 40
     except ValueError:
         window_val = 40
+    if window_val < 2:
+        return HTMLResponse("<h3>window_size must be at least 2</h3>", status_code=400)
 
     # Normalize unknown analysis_type → full
     if analysis_type not in ("full", "player", "vi_only", "voronoi", "trajectory", "heatmap"):
@@ -279,6 +284,19 @@ async def analyze(
         # ── Build results HTML ──
         task_name = task_dir.name
         n_files = len(csv_files)
+        team_summary_html = ""
+        if vi_json is not None:
+            summary_path = task_dir / "team_vi_summary.json"
+            with open(summary_path, "r", encoding="utf-8") as f:
+                team_summary = json.load(f)
+            mean_team_vi = team_summary.get("mean_team_vi", {})
+            if mean_team_vi:
+                team_summary_html = (
+                    '<div class="card"><h3>Full-match mean team VI rate</h3>'
+                    f'<p>Home: {float(mean_team_vi.get("home", 0.0)):.6f} bits/s'
+                    f' &nbsp; Away: {float(mean_team_vi.get("away", 0.0)):.6f} bits/s</p>'
+                    '</div>'
+                )
         chart_html = "".join(
             f'<div class="card"><h3>{label}</h3>'
             f'<img src="/results-files/{task_name}/{path}" class="chart-img"></div>'
@@ -289,6 +307,7 @@ async def analyze(
             '<link rel="stylesheet" href="/static/style.css"></head><body>'
             '<main class="container"><h2>Analysis Results</h2>'
             f'<p>Task: <code>{task_name}</code> | CSV files: {n_files}</p>'
+            f'{team_summary_html}'
             f'{chart_html}'
             '<a href="/" class="btn" style="margin-top:2rem">Back</a>'
             '</main></body></html>'
@@ -412,8 +431,8 @@ _DEFAULT_UPLOAD_HTML = """<!DOCTYPE html>
         <option value="heatmap">Heatmap Only</option>
       </select>
       <input type="text" name="player_id" placeholder="Player ID (for player/heatmap/trajectory)">
-      <input type="number" name="fps" value="10" min="1" step="0.1" placeholder="fps (default 10)">
-      <input type="number" name="window_size" value="40" min="1" step="1" placeholder="window size in samples (default 40 = 4s @10Hz)">
+      <input type="number" name="fps" value="10" min="1" step="0.1" placeholder="CSV sampling fps (default 10)">
+      <input type="number" name="window_size" value="40" min="2" step="1" placeholder="window size in samples (default 40 = 4s @10Hz)">
       <label style="display:flex; align-items:center; gap:0.5rem; margin-bottom:0.8rem;">
         <input type="checkbox" name="include_ball" value="1" style="width:auto;">
         Include Ball Trajectory

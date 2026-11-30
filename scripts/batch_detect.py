@@ -10,7 +10,7 @@ Usage:
 
 Output:
     One CSV per video segment: coords_<segment_name>.csv
-    Format: 帧号,球员ID,画面X,画面Y,雷达X,雷达Y,真实X(米),真实Y(米),队伍
+    Format: 帧号,球员ID,真实X(米),真实Y(米),队伍
 """
 
 import argparse

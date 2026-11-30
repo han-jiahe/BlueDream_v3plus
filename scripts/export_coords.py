@@ -9,7 +9,7 @@ Full Soccer_Analysis pipeline:
   4. YOLOv11n-pose → 29 pitch keypoints → Homography → real-world coords
 
 Output CSV (v3-compatible):
-  帧号, 球员ID, 画面X, 画面Y, 雷达X, 雷达Y, 真实X(米), 真实Y(米), 队伍
+  帧号, 球员ID, 真实X(米), 真实Y(米), 队伍
 
 Video output modes (--viz):
   none      CSV only (fastest)
@@ -64,11 +64,9 @@ from player_annotations import AnnotatorManager
 from sports.annotators.soccer import draw_pitch
 from sports.configs.soccer import SoccerPitchConfiguration
 
-# CSV header (v3-compatible)
+# CSV header (v3-compatible): only the 5 columns consumed by downstream VI analysis
 CSV_HEADER = [
     "帧号", "球员ID",
-    "画面X", "画面Y",
-    "雷达X", "雷达Y",
     "真实X(米)", "真实Y(米)",
     "队伍",
 ]
@@ -334,8 +332,6 @@ def main():
                     )):
                         all_players.append({
                             "tracker_id": int(tid) if tid is not None else i,
-                            "screen_x": (bbox[0] + bbox[2]) / 2,
-                            "screen_y": bbox[3],
                             "pitch_x": float(px), "pitch_y": float(py),
                             "team": int(team_id),
                         })
@@ -389,8 +385,6 @@ def main():
 
             csv_writer.writerow([
                 frame_num, p["tracker_id"],
-                round(p["screen_x"], 1), round(p["screen_y"], 1),
-                round(p["pitch_x"], 1), round(p["pitch_y"], 1),
                 round(rx, 2), round(ry, 2), p["team"],
             ])
 

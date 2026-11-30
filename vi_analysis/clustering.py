@@ -134,26 +134,42 @@ def _contingency(cluster_A, cluster_B):
     return rij, pi, qj, node_pair, cnt
 
 
+def vi_with_per_node(cluster_A, cluster_B):
+    """
+    一次计算总 VI 与每节点 VI 贡献，避免重复构建列联表。
+
+    节点间的拆分贡献与论文公式(3)一致；其总和即公式(2)的 VI。
+    """
+    rij, pi, qj, node_pair, cnt = _contingency(cluster_A, cluster_B)
+    cell_nodes = {}
+    for tid, cell in node_pair.items():
+        cell_nodes.setdefault(cell, []).append(tid)
+
+    vi_val = 0.0
+    contrib = {}
+    for (i, j), tids in cell_nodes.items():
+        r = rij[i, j]
+        if r > 0:
+            # r > 0 时必有 pi[i] >= r > 0 且 qj[j] >= r > 0，不会出现 log(0)
+            cell_vi = -r * (np.log2(r / pi[i]) + np.log2(r / qj[j]))
+            vi_val += cell_vi
+            node_vi = float(cell_vi / int(cnt[i, j]))
+            for tid in tids:
+                contrib[tid] = node_vi
+        else:
+            for tid in tids:
+                contrib[tid] = 0.0
+
+    return float(vi_val), contrib
+
+
 def vi(cluster_A, cluster_B):
     """
-    计算两个聚类结果之间的 Variation of Information (VI)（论文公式(2)，label eq:3）
+    计算两个聚类结果之间的 Variation of Information（论文公式(2)，label eq:3）。
 
-        VI(X;Y) = -Σ_ij r_ij [log2(r_ij/p_i) + log2(r_ij/q_j)]   （bit，恒 ≥ 0）
-
-    cluster_A, cluster_B: 簇字典，格式同 hierarchical_clustering_by_nearest_neighbor 的输出。
-    节点数 n 取两个聚类的节点并集（完整 11v11 下 = 24 = 22 球员 + 2 球门），
-    单侧缺失的节点按单元素簇补入，因此换人/漏检也会被正确计入。
+    节点数 n 取两个聚类的节点并集；单侧缺失的节点按单元素簇补入。
     """
-    rij, pi, qj, _, _ = _contingency(cluster_A, cluster_B)
-    vi_val = 0.0
-    k, l = rij.shape
-    for i in range(k):
-        for j in range(l):
-            r = rij[i, j]
-            if r > 0:
-                # r > 0 时必有 pi[i] >= r > 0 且 qj[j] >= r > 0，不会出现 log(0)
-                vi_val -= r * (np.log2(r / pi[i]) + np.log2(r / qj[j]))
-    return float(vi_val)
+    return vi_with_per_node(cluster_A, cluster_B)[0]
 
 
 def vi_per_node(cluster_A, cluster_B):
@@ -168,17 +184,7 @@ def vi_per_node(cluster_A, cluster_B):
     所以换人/漏检节点也会得到其应得的贡献。
     所有节点贡献之和 == vi()（总 VI）。
     """
-    rij, pi, qj, node_pair, cnt = _contingency(cluster_A, cluster_B)
-    contrib = {}
-    for tid, (i, j) in node_pair.items():
-        intersect_size = int(cnt[i, j])  # = |x_i ∩ y_j|（精确整数，且 ≥ 1）
-        if intersect_size > 0:
-            r = rij[i, j]
-            term = r * (np.log2(r / pi[i]) + np.log2(r / qj[j]))
-            contrib[tid] = float(-term / intersect_size) + 0.0  # +0.0 归一化 -0.0
-        else:
-            contrib[tid] = 0.0
-    return contrib
+    return vi_with_per_node(cluster_A, cluster_B)[1]
 
 def visualize_clusters(frame, clusters, output_path=None):
     """
