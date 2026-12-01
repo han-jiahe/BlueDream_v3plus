@@ -1,7 +1,5 @@
 import math
 import numpy as np
-import cv2
-import random
 
 def euclidean_distance(p1, p2):
     """计算两点之间的欧氏距离（基于球场坐标）"""
@@ -193,6 +191,10 @@ def visualize_clusters(frame, clusters, output_path=None):
     clusters: 簇字典
     output_path: 若指定，保存图像
     """
+    # OpenCV / random 只在真正画图时需要：无头环境下仅做 VI 计算不应被 cv2 拖累
+    import cv2
+    import random
+
     # 为每个簇生成随机颜色
     colors = {}
     for cid in clusters:

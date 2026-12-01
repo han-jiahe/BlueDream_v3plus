@@ -39,6 +39,15 @@ def _team_map_of(sample):
     return team_of
 
 
+def _moving_average(values, window):
+    """尾随滑动平均；长度不足时返回空数组。"""
+    values = np.asarray(values, dtype=float)
+    if len(values) < window:
+        return np.array([], dtype=float)
+    csum = np.cumsum(np.insert(values, 0, 0.0))
+    return (csum[window:] - csum[:-window]) / float(window)
+
+
 def _pair_vi_rates(cluster_before, cluster_after, timestamp_before, timestamp_after):
     dt = float(timestamp_after) - float(timestamp_before)
     if dt <= 0:
@@ -79,33 +88,89 @@ def mean_team_vi(results):
     }
 
 
-def compute_vi_rates(samples, lag=40):
+def _vi_rate_paper(clusters, timestamps, lag, samples):
+    """论文口径（arXiv:2102.11182 §Procedures）：
+
+    1. V̇I_t = VI(C_{t-1}, C_t) / (t_t - t_{t-1})      —— 相邻两次观测的差分率
+    2. 对 V̇I 再做 4 s 滑动平均（10 Hz 下 lag=40 个采样点）
+
+    球员/球队分解同理：先按公式(3) 得到每个节点的 VI 贡献，除以同一 Δt，
+    再在同样的滑动窗口内取平均。
+    """
+    n = len(clusters)
+    if n < 2:
+        return []
+    dt = []
+    vi_series = []
+    per_series = []
+    for i in range(1, n):
+        pair = _pair_vi_rates(clusters[i - 1], clusters[i],
+                              timestamps[i - 1], timestamps[i])
+        dt.append(pair["dt"])
+        vi_series.append(pair["total_vi"])
+        per_series.append(pair["player_vi_rates"])
+
+    rates = np.asarray(vi_series, dtype=float) / np.asarray(dt, dtype=float)
+    tids = sorted({tid for d in per_series for tid in d})
+    per_rates = {tid: np.asarray([d.get(tid, 0.0) for d in per_series], dtype=float)
+                 for tid in tids}
+
+    mw_rate = _moving_average(rates, lag)
+    mw_vi = _moving_average(vi_series, lag)
+    mw_dt = _moving_average(dt, lag)
+    mw_per = {tid: _moving_average(v, lag) for tid, v in per_rates.items()}
+
+    results = []
+    for k, t in enumerate(range(lag, n)):
+        player_vi = {tid: float(mw_per[tid][k]) for tid in tids
+                     if np.isfinite(mw_per[tid][k])}
+        team_of = _team_map_of(samples[t])
+        team_vi = defaultdict(float, {"home": 0.0, "away": 0.0})
+        for tid, rate in player_vi.items():
+            team = team_of.get(tid)
+            if tid > 0 and team in ("home", "away"):
+                team_vi[team] += rate
+        results.append({
+            "timestamp": timestamps[t],
+            "frame_index": t,
+            "lag": lag,
+            "pair_count": lag,
+            "method": "paper",
+            "dt": float(mw_dt[k]),
+            "total_vi": max(0.0, float(mw_vi[k])),
+            "vi_rate": max(0.0, float(mw_rate[k])),
+            "player_vi": player_vi,
+            "team_vi": dict(team_vi),
+        })
+    return results
+
+
+def compute_vi_rates(samples, lag=40, method="paper"):
     """
     计算逐时刻（滚动窗口）的 VI 率序列。
 
+    method="paper"（默认，论文口径）：
+        V̇I_t = VI(C_{t-1}, C_t) / Δt，再做 lag 个采样点的滑动平均。
+        论文原文："the usage of differentials and measuring change in bps";
+        "Results shown use 4s sample windows"（10 Hz → lag=40）。
+
+    method="pairs"（旧实现，保留用于对比）：
+        以 t 结尾的 lag 个采样点内，所有两两样本对的 VI/Δt 取算术平均。
+        注意：**这不是论文的定义**——它把 0.1 s~4 s 不同间隔的对混在一起平均，
+        会把论文强调的"约 80% 采样点聚类不变"的稀疏性和尖峰结构抹平。
+
     Args:
         samples: samples.json 读入的 list；每个元素含 timestamp / players / ...
-        lag: 窗口长度（采样点数）。每个窗口的所有无序样本对均参与平均。
+        lag: 滑动平均窗口（采样点数），10 Hz 下 40 点 = 4 s。
+        method: "paper" 或 "pairs"。
 
     Returns:
-        list[dict]，每个元素对应一个时刻 t（窗口末端），键：
-          - timestamp : 该时刻（秒）
-          - frame_index: 采样点下标 t
-          - lag       : 窗口长度（采样点数）
-          - total_vi  : 窗口内样本对的平均总 VI（bit）
-          - dt        : 窗口内样本对的平均时间间隔（秒）
-          - vi_rate   : 窗口内所有样本对 VI / dt 的算术平均（bit/s）
-          - player_vi : {track_id: VI 率}（公式(3)，含球员和球门）
-          - team_vi   : {team: VI 率}（仅累加该队球员，不含球门）
-
-    节点数 n 取每个样本对两个聚类的节点并集；单侧缺失的节点按单元素簇补入。
-
-    全场 VI 和球员/球门 VI 使用论文公式(2)/(3)。球队 VI 按说明文件，
-    只对正数球员 track_id 的个人贡献求和，不包含球门节点。
+        list[dict]，键：timestamp / frame_index / lag / dt / total_vi /
+        vi_rate / player_vi / team_vi / method
     """
     if lag < 2:
         raise ValueError("lag 必须 >= 2（窗口至少需要两个样本）")
-    if len(samples) < lag:
+    if len(samples) < lag + 1:
         return []
 
     timestamps = [float(sample["timestamp"]) for sample in samples]
@@ -115,6 +180,11 @@ def compute_vi_rates(samples, lag=40):
         raise ValueError("样本时间戳必须严格递增")
 
     clusters = [_cluster_sample(s) for s in samples]
+    if method == "paper":
+        return _vi_rate_paper(clusters, timestamps, lag, samples)
+    if method != "pairs":
+        raise ValueError(f"未知 method: {method!r}")
+
     results = []
     pair_count = lag * (lag - 1) // 2
     pair_records = defaultdict(list)
@@ -243,7 +313,7 @@ def _selfcheck():
         per = vi_per_node(A, B)
         assert abs(sum(per.values()) - tot) < 1e-9, (tot, per)
 
-    # ---- 4) Every pair in a 3-sample window contributes its own VI / dt rate ----
+    # ---- 4) 论文口径：相邻样本差分率，再做 lag 点滑动平均 ----
     import sys
     import unittest.mock
 
@@ -271,20 +341,27 @@ def _selfcheck():
         side_effect=lambda sample: sample["_clusters"],
     ):
         rates = compute_vi_rates(samples, lag=3)
-    assert len(rates) == 2
-    expected_rate = vi(a, b) * (1.0 + 0.5) / 3.0
-    for r in rates:
-        assert r["pair_count"] == 3
-        assert abs(r["vi_rate"] - expected_rate) < 1e-9
-        assert abs(r["dt"] - 2.0) < 1e-9
-        assert abs(sum(r["player_vi"].values()) - r["vi_rate"]) < 1e-9
-        assert abs(
-            sum(r["team_vi"].values())
-            - sum(v for tid, v in r["player_vi"].items() if tid > 0)
-        ) < 1e-9
-        assert abs(sum(r["team_vi"].values()) - r["vi_rate"]) > 1e-6
+        rates_pairs = compute_vi_rates(samples, lag=3, method="pairs")
+    v_ab = vi(a, b)
+    # 相邻差分率：V/1, V/2, V/1 → 滑动平均 = (V + 0.5V + V)/3
+    expected_rate = v_ab * (1.0 + 0.5 + 1.0) / 3.0
+    assert len(rates) == 1, rates
+    r = rates[0]
+    assert r["method"] == "paper"
+    assert abs(r["vi_rate"] - expected_rate) < 1e-9, (r["vi_rate"], expected_rate)
+    assert abs(r["dt"] - (1.0 + 2.0 + 1.0) / 3.0) < 1e-9
+    assert abs(sum(r["player_vi"].values()) - r["vi_rate"]) < 1e-9
+    assert abs(
+        sum(r["team_vi"].values())
+        - sum(v for tid, v in r["player_vi"].items() if tid > 0)
+    ) < 1e-9
+    assert abs(sum(r["team_vi"].values()) - r["vi_rate"]) > 1e-6
+    # 两种口径必须给出不同的数字（旧实现把所有样本对混在一起平均）
+    old = rates_pairs[0]["vi_rate"]
+    assert abs(old - expected_rate) > 1e-6, (old, expected_rate)
+    assert abs(old - v_ab * (1.0 + 0.5) / 3.0) < 1e-9
     average_teams = mean_team_vi(rates)
-    assert abs(average_teams["home"] - sum(r["team_vi"]["home"] for r in rates) / 2) < 1e-9
+    assert abs(average_teams["home"] - sum(r["team_vi"]["home"] for r in rates) / 1) < 1e-9
 
     steady_sample = {
         "players": [_mk_node(1, "home", 0, 0), _mk_node(2, "away", 10, 0)]
@@ -294,9 +371,12 @@ def _selfcheck():
         for t in range(40)
     ]
     assert compute_vi_rates(forty_samples[:39], lag=40) == []
-    forty_rates = compute_vi_rates(forty_samples, lag=40)
+    # 40 个采样点只有 39 个相邻差分率，凑不满 40 点窗口 → 无输出（需要 lag+1 个采样点）
+    assert compute_vi_rates(forty_samples, lag=40) == []
+    forty_one = forty_samples + [{"timestamp": 40 * 0.1, **steady_sample}]
+    forty_rates = compute_vi_rates(forty_one, lag=40)
     assert len(forty_rates) == 1
-    assert forty_rates[0]["pair_count"] == 780
+    assert abs(forty_rates[0]["vi_rate"]) < 1e-12
     assert abs(forty_rates[0]["vi_rate"]) < 1e-12
 
     print("clustering_vi self-check passed (all assertions OK)")

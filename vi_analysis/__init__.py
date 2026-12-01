@@ -17,7 +17,17 @@ from .clustering import (
 )
 from .clustering_vi import compute_vi_rates, compute_vi_rates_to_json
 from .vi_analysis import compute_vi_distribution
-from .voronoi_vi import compute_voronoi_vi_from_csv, compute_frame_vi
+
+# Voronoi 是附件项，依赖 shapely/scipy；缺失时不应影响论文口径的聚类 VI 计算
+try:
+    from .voronoi_vi import compute_voronoi_vi_from_csv, compute_frame_vi
+    _HAS_VORONOI = True
+except ImportError as _exc:  # pragma: no cover
+    compute_voronoi_vi_from_csv = None
+    compute_frame_vi = None
+    _HAS_VORONOI = False
+    import warnings
+    warnings.warn(f"Voronoi 附件不可用（{_exc}）；论文口径的聚类 VI 不受影响")
 
 __all__ = [
     # 论文口径（聚类 VI）
